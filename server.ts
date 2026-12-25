@@ -1,3 +1,4 @@
+
 import path from 'path';
 import fs from 'fs';
 import express from 'express';
@@ -16,10 +17,9 @@ import { adminRouter } from './server/routes/admin.ts';
 import { paymentsRouter, handleStripeWebhook } from './server/routes/payments.ts';
 import { aiRouter } from './server/routes/ai.ts';
 
-async function startServer() {
+export async function createApp() {
   const app = express();
 
-  // Required behind Cloud Run / reverse proxies for secure cookies and rate-limiter IP accuracy
   app.set('trust proxy', 1);
 
   const allowedOrigins = new Set([
@@ -41,14 +41,12 @@ async function startServer() {
     })
   );
 
-  // Stripe Webhook MUST receive raw Buffer BEFORE express.json() parses the body
   app.post(
     '/api/payments/webhook',
     express.raw({ type: 'application/json' }),
     handleStripeWebhook
   );
 
-  // Mount Better Auth handler BEFORE express.json() so it manages its own body stream cleanly
   app.all('/api/auth/*', async (req, res) => {
     try {
       const auth = await getAuth();
@@ -66,7 +64,6 @@ async function startServer() {
   app.use(express.json({ limit: '2mb' }));
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
-  // Rate limit API endpoints to protect against abuse
   app.use(
     '/api',
     rateLimit({
@@ -78,9 +75,9 @@ async function startServer() {
     })
   );
 
-  // Health & session hydration endpoint (never exposes secrets)
   app.get('/api/me', optionalAuth, async (req, res) => {
     let needsAdminSetup = false;
+
     try {
       const db = await getDb();
       const activeAdmins = await db.collection('users').countDocuments({
@@ -106,18 +103,19 @@ async function startServer() {
     });
   });
 
-  // One-time initial Admin bootstrap — permanently disabled once any active Admin exists
   app.post('/api/bootstrap-admin', verifyToken, async (req, res) => {
     try {
       if (env.adminEmail) {
         res.status(403).json({ error: 'Admin role is pre-assigned via server environment configuration.' });
         return;
       }
+
       const db = await getDb();
       const activeAdmins = await db.collection('users').countDocuments({
         role: 'admin',
         isBlocked: { $ne: true },
       });
+
       if (activeAdmins > 0) {
         res.status(403).json({ error: 'An administrator account already exists for this marketplace.' });
         return;
@@ -128,23 +126,25 @@ async function startServer() {
         { $set: { role: 'admin', updatedAt: new Date() } },
         { returnDocument: 'after' }
       );
+
       if (!updated) {
         res.status(404).json({ error: 'Account record not found.' });
         return;
       }
+
       res.json({ user: mapUserDoc(updated as unknown as Record<string, unknown>) });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message || 'Unable to initialize administrator account.' });
     }
   });
 
-  // Authenticated image upload endpoint (uses ImgBB if configured, otherwise local verified /uploads)
   app.post('/api/uploads/image', verifyToken, imageUpload.single('image'), async (req, res) => {
     try {
       if (!req.file) {
         res.status(400).json({ error: 'Please select an image file to upload.' });
         return;
       }
+
       const url = await storeUploadedImage(req.file);
       res.status(201).json({ url });
     } catch (err) {
@@ -152,7 +152,6 @@ async function startServer() {
     }
   });
 
-  // Feature API routers
   app.use('/api/public', publicRouter);
   app.use('/api/buyer', buyerRouter);
   app.use('/api/seller', sellerRouter);
@@ -160,15 +159,12 @@ async function startServer() {
   app.use('/api/payments', paymentsRouter);
   app.use('/api/ai', aiRouter);
 
-  // Serve verified uploaded preview/profile images (NEVER private_storage)
   app.use('/uploads', express.static(PUBLIC_UPLOADS_DIR));
 
-  // API 404 fallback
   app.use('/api/*', (_req, res) => {
     res.status(404).json({ error: 'API route not found.', code: 'API_NOT_FOUND' });
   });
 
-  // Mount Vite middleware in development or static dist in production
   const distDir = path.resolve(process.cwd(), 'dist');
   const isProd = env.isProduction && fs.existsSync(path.join(distDir, 'index.html'));
 
@@ -186,17 +182,23 @@ async function startServer() {
     });
   }
 
-  // Global error handler
   app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     res.status(500).json({ error: err.message || 'Unexpected server error.' });
   });
 
-  app.listen(env.port, '0.0.0.0', () => {
-    console.log(`PixelMart full-stack server running at http://0.0.0.0:${env.port}`);
-  });
+  return app;
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start PixelMart server:', err);
-  process.exit(1);
-});
+// Local development server
+if (!process.env.VERCEL) {
+  createApp()
+    .then((app) => {
+      app.listen(env.port, '0.0.0.0', () => {
+        console.log(`PixelMart server running on port ${env.port}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start PixelMart server:', err);
+      process.exit(1);
+    });
+}
